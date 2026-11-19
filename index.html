@@ -6741,6 +6741,30 @@ function saveStockCount(){
       });
       // ล็อตที่นับได้ 0 — เอาออกจากรายการในแอปด้วย
       item.lots = (item.lots||[]).filter(function(x){ return (parseFloat(x.qty)||0) > 0 || x.lot==='—' || x.lot==='-'; });
+      // ★ ปรับถัง "ไม่ระบุล็อต (—)" ให้ตรงด้วย — ยอดที่เหลือหลังหักล็อตมีชื่อสุดท้าย = counted − ล็อตมีชื่อ
+      //   ทำให้หน้านับสต๊อกเคลียร์/ปรับถัง "—" ได้จริง (เดิมปรับแค่ล็อตมีชื่อ ถัง "—" เก่าเลยค้าง)
+      //   และช่วยซ่อม "—" ที่บวมเกินให้ลงตรงกับ (คงเหลือ − ล็อตมีชื่อ) อัตโนมัติทุกครั้งที่นับ
+      var finalNamed = realLotsOf(item).reduce(function(s,L){ return s+(parseFloat(L.qty)||0); }, 0);
+      var targetOpen = Math.max(0, c.counted - finalNamed);
+      // ถังไม่ระบุล็อตอาจมีหลายแถว/หลายรูปเครื่องหมาย ("—" กับ "-") — รวมทั้งหมดแล้วปรับให้ได้ยอดเป้า
+      var openRows = (item.lots||[]).filter(function(x){ return x.lot==='—' || x.lot==='-'; });
+      var curOpen = openRows.reduce(function(s,x){ return s+(parseFloat(x.qty)||0); }, 0);
+      var od = targetOpen - curOpen;
+      if(od > 0){
+        // ขาด → เติมเข้าแถว "—" (สร้างถ้ายังไม่มี)
+        syncPromises.push(syncOrQueue(GS_ITEMS_URL, { action:'upsertLot', code:item.code, name:item.name, lot:'—', qty:od }, 'ปรับไม่ระบุล็อต: '+item.name));
+        var emRow = openRows.find(function(x){ return x.lot==='—'; });
+        if(emRow){ emRow.qty = (parseFloat(emRow.qty)||0) + od; }
+        else { (item.lots=item.lots||[]).push({ lot:'—', recv:'—', exp:'—', qty:od }); }
+      } else if(od < 0){
+        // เกิน → หักจากแต่ละแถว open จนครบ (เผื่อมีทั้ง "—" และ "-")
+        var need = -od;
+        openRows.forEach(function(x){
+          if(need<=0) return;
+          var q = parseFloat(x.qty)||0, take = Math.min(q, need);
+          if(take>0){ syncPromises.push(syncOrQueue(GS_ITEMS_URL, { action:'deductLot', code:item.code, name:item.name, lot:x.lot, qty:take }, 'ปรับไม่ระบุล็อต: '+item.name)); x.qty = q - take; need -= take; }
+        });
+      }
     }
   });
   Promise.all(syncPromises).then(function(results){
