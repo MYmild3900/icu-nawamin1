@@ -4296,9 +4296,17 @@ function updateDashStats(){
 function exportHist(){
   if(typeof denyNonAdmin==='function' && denyNonAdmin()) return;
   if (TXLOG.length === 0) { alert('ยังไม่มีข้อมูลประวัติค่ะ'); return; }
+  // ครอบด้วยอัญประกาศถ้ามีจุลภาค/อัญประกาศ/ขึ้นบรรทัด — กันชื่อพัสดุ/ล็อตที่มี "," ทำคอลัมน์เพี้ยน
+  var q = function(v){ v = String(v==null?'':v); return /[",\n]/.test(v) ? '"'+v.replace(/"/g,'""')+'"' : v; };
   let csv = 'วันที่,ประเภท,ชื่อพัสดุ,รหัส,Lot,จำนวน,หน่วย,ผู้ทำรายการ,คงเหลือ\n';
   TXLOG.forEach(tx => {
-    csv += `${tx.date},${tx.type==='recv'?'รับเข้า':'เบิกออก'},${tx.name},${tx.code},${tx.lot},${tx.type==='recv'?'+':'−'}${tx.qty},${tx.unit},${tx.user},${tx.newStock}\n`;
+    // แยกประเภทให้ครบ 3: รับเข้า / เบิกออก / ปรับยอด (เดิมเหมา adj เป็น "เบิกออก")
+    var typeLabel = tx.type==='recv' ? 'รับเข้า' : tx.type==='adj' ? 'ปรับยอด' : 'เบิกออก';
+    var n = parseFloat(tx.qty)||0;
+    // ปรับยอดใช้เครื่องหมายตามค่าจริง (+เพิ่ม/−ลด/0 เท่าเดิม) — เดิมใส่ "−" นำหน้าเสมอ ทำให้เป็น "−-12"/"−0"
+    var qtyStr = tx.type==='adj' ? (n>0?'+'+n : n<0?'−'+Math.abs(n) : '0')
+               : (tx.type==='recv'?'+':'−')+Math.abs(n);
+    csv += [q(tx.date),q(typeLabel),q(tx.name),q(tx.code),q(tx.lot),q(qtyStr),q(tx.unit),q(tx.user),q(tx.newStock)].join(',')+'\n';
   });
   const blob = new Blob(['﻿'+csv], {type:'text/csv;charset=utf-8'});
   const url  = URL.createObjectURL(blob);
@@ -4806,10 +4814,15 @@ function exportSCCSV(){
   if(!item){alert('ไม่พบพัสดุค่ะ');return;}
   var tx = TXLOG.filter(function(t){return t.code===item.code||t.name===item.name;});
   if(tx.length===0){alert('ยังไม่มีรายการค่ะ');return;}
-  var csv='วันที่,ประเภท,รับเข้า,เบิกออก,คงเหลือ,Lot,ผู้บันทึก\n';
+  var q=function(v){ v=String(v==null?'':v); return /[",\n]/.test(v)?'"'+v.replace(/"/g,'""')+'"':v; };
+  var csv='วันที่,ประเภท,รับเข้า,เบิกออก,ปรับยอด,คงเหลือ,Lot,ผู้บันทึก\n';
   tx.forEach(function(t){
-    var isR=t.type==='recv';
-    csv+=t.date+','+(isR?'รับเข้า':'เบิกออก')+','+(isR?t.qty:'')+','+(isR?'':t.qty)+','+t.newStock+','+t.lot+','+t.user+'\n';
+    var typeLabel=t.type==='recv'?'รับเข้า':t.type==='adj'?'ปรับยอด':'เบิกออก';
+    var n=parseFloat(t.qty)||0;
+    var recvCol=t.type==='recv'?t.qty:'';
+    var wdCol=(t.type!=='recv'&&t.type!=='adj')?t.qty:'';
+    var adjCol=t.type==='adj'?(n>0?'+'+n:n<0?'−'+Math.abs(n):'0'):'';   // ปรับยอดแยกคอลัมน์ ไม่ปนเบิกออก
+    csv+=[q(t.date),q(typeLabel),q(recvCol),q(wdCol),q(adjCol),q(t.newStock),q(t.lot),q(t.user)].join(',')+'\n';
   });
   var blob=new Blob(['\ufeff'+csv],{type:'text/csv;charset=utf-8-sig'});
   var url=URL.createObjectURL(blob);
