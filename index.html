@@ -2184,11 +2184,11 @@ body.role-user [onclick^="openAddStaff"]{display:none !important}
         <thead>
           <tr>
             <th>วันที่/เวลา</th><th>ประเภท</th><th>พัสดุ</th><th>Lot</th>
-            <th>จำนวน</th><th>หน่วย</th><th>ผู้ทำรายการ</th><th>คงเหลือ</th>
+            <th>จำนวน</th><th>หน่วย</th><th>ผู้ทำรายการ</th><th>คงเหลือ</th><th>แก้ไข</th>
           </tr>
         </thead>
         <tbody id="hist-tbody">
-          <tr><td colspan="8" style="text-align:center;padding:24px;color:var(--g4)">
+          <tr><td colspan="9" style="text-align:center;padding:24px;color:var(--g4)">
             <div style="font-size:32px;margin-bottom:6px">📋</div>
             ยังไม่มีประวัติรายการ<br>
             <span style="font-size:11px">เริ่มรับเข้าหรือเบิกออกพัสดุเพื่อดูประวัติค่ะ 😊</span>
@@ -4179,6 +4179,72 @@ function parseHistDate(s){
     })
     .catch(function(err){ console.warn('loadHist error:', err); });
 }
+// ── ยกเลิก/แก้ไขรายการ (เฉพาะ admin) — บันทึกเป็น "รายการกลับ" เก็บร่องรอย กันยกเลิกซ้ำด้วย ref + txId คงที่ ──
+function txRefKey(tx){ return [tx.type, tx.code, tx.qty, tx.date, tx.user].join('~'); }
+function escA(s){ return String(s==null?'':s).replace(/&/g,'&amp;').replace(/"/g,'&quot;').replace(/</g,'&lt;'); }
+function hashStr(s){ var h=0; s=String(s); for(var i=0;i<s.length;i++){ h=(Math.imul(h,31)+s.charCodeAt(i))|0; } return (h>>>0).toString(36); }
+// แยกข้อความล็อตเป็นรายล็อต: "L1×20, L2×5" → [{lot:L1,qty:20},{lot:L2,qty:5}] ; "L" หรือ "—" → qty=ยอดรวม
+function parseLotStr(lotStr, total){
+  var s=String(lotStr||'').trim();
+  if(!s || s==='—' || s==='-') return [{lot:'—', qty:total}];
+  var parts=s.split(',').map(function(x){return x.trim();}).filter(Boolean);
+  var res=[], acc=0;
+  parts.forEach(function(p){
+    var m=p.match(/^(.*)[×xX](\d+(?:\.\d+)?)$/);
+    if(m){ var q=parseFloat(m[2])||0; res.push({lot:m[1].trim(), qty:q}); acc+=q; }
+    else res.push({lot:p, qty:null});
+  });
+  var rem=total-acc;
+  res.forEach(function(r){ if(r.qty===null){ r.qty=(res.length===1?total:Math.max(0,rem)); rem=0; } });
+  return res.filter(function(r){ return (parseFloat(r.qty)||0)>0; });
+}
+function voidTxFromBtn(btn){
+  if(typeof denyNonAdmin==='function' && denyNonAdmin()) return;
+  var d=btn.dataset;
+  var type=d.vtype, code=String(d.vcode||''), name=d.vname||'', unit=d.vunit||'', lot=d.vlot||'—';
+  var qty=Math.abs(parseFloat(d.vqty)||0), odate=d.vdate||'', ouser=d.vuser||'';
+  if(qty<=0){ alert('รายการนี้จำนวนเป็น 0 ไม่ต้องยกเลิกค่ะ'); return; }
+  var item=ITEMS.find(function(i){ return String(i.code)===code; });
+  if(!item){ alert('ไม่พบพัสดุนี้ในระบบค่ะ'); return; }
+  var isRecv=(type==='recv');
+  var revDelta=isRecv ? -qty : qty;                 // ยกเลิกรับเข้า=ลดคืน · ยกเลิกเบิก=เพิ่มคืน
+  var oldCur=parseFloat(item.cur)||0, newCur=Math.max(0, oldCur+revDelta);
+  var actWord=isRecv?'รับเข้า':'เบิกออก';
+  if(!confirm('↩️ ยกเลิก'+actWord+'นี้ใช่ไหมคะ?\n\n'+name+'   '+(isRecv?'+':'−')+qty+' '+unit+'\nเมื่อ '+odate+'  โดย '+ouser+'\nล็อต: '+lot+'\n\nระบบจะปรับยอดกลับ: คงเหลือ '+oldCur+' → '+newCur+' '+unit+'\nและบันทึกเป็นรายการ "ยกเลิก" ไว้ในประวัติ (ย้อนดูได้ค่ะ)')) return;
+  var now=new Date();
+  var user=(document.getElementById('sbn')||{}).textContent||'พยาบาล';
+  var refk=[type,code,(parseFloat(d.vqty)||0),odate,ouser].join('~');  // ให้ตรงกับ txRefKey ของรายการเดิม
+  var base='void'+hashStr(refk);     // txId คงที่ต่อรายการเดิม — กดซ้ำ/หลายคน/รีเพลย์คิว จะไม่หักซ้ำ
+  var sync=[];
+  // 1) ปรับยอดคงเหลือกลับ (ส่วนต่าง + ล็อก + txId)
+  sync.push(syncOrQueue(GS_ITEMS_URL, { action:'adjustStock', code:code, delta:revDelta, txId:base+'a' }, 'ยกเลิก: '+name));
+  // 2) กลับทะเบียนล็อต (รับ→หักคืน · เบิก→เพิ่มคืน) ตามรายล็อตในรายการเดิม
+  var lots=parseLotStr(lot, qty);
+  lots.forEach(function(L,ix){
+    var act=isRecv?'deductLot':'upsertLot';
+    sync.push(syncOrQueue(GS_ITEMS_URL, { action:act, code:code, name:name, lot:L.lot, qty:L.qty, txId:base+'l'+ix }, 'ยกเลิกล็อต: '+name+' '+L.lot));
+    var ex=(item.lots||[]).find(function(x){ return String(x.lot)===String(L.lot); });
+    if(isRecv){ if(ex) ex.qty=Math.max(0,(parseFloat(ex.qty)||0)-L.qty); }
+    else { if(ex) ex.qty=(parseFloat(ex.qty)||0)+L.qty; else (item.lots=item.lots||[]).push({lot:L.lot,recv:'—',exp:'—',qty:L.qty}); }
+  });
+  item.lots=(item.lots||[]).filter(function(x){ return (parseFloat(x.qty)||0)>0 || x.lot==='—' || x.lot==='-'; });
+  item.cur=newCur;
+  // 3) ลงประวัติเป็น "ปรับยอด" (รายการกลับ) + ⟲ref กันยกเลิกซ้ำ (จำได้แม้รีโหลด)
+  var note='↩️ยกเลิก'+actWord+' '+odate+' โดย '+ouser+' ⟲ref:'+refk;
+  sync.push(syncOrQueue(GS_HISTORY_URL, { date:thaiDate(now), type:'ปรับยอด', code:code, name:name, qty:revDelta, remaining:newCur, lot:lot, user:user, note:note, txId:base+'h' }, 'ประวัติยกเลิก: '+name));
+  TXLOG.unshift({ date:thaiDate(now), rawDate:now, type:'adj', name:name, code:code, qty:revDelta, newStock:newCur, lot:lot, unit:unit, user:user, note:note });
+  btn.disabled=true; btn.textContent='⏳';
+  if(typeof updateDashStats==='function') updateDashStats();
+  if(typeof syncStockTable==='function') syncStockTable();
+  if(typeof filterStock==='function') filterStock();
+  Promise.all(sync).then(function(res){
+    var ok=res.every(function(x){ return x; });
+    alert(ok ? '✅ ยกเลิกรายการเรียบร้อยค่ะ — คงเหลือ '+name+' ปรับเป็น '+newCur+' '+unit
+             : '✅ ยกเลิกในแอปแล้วค่ะ\n📡 บางส่วนรอส่งขึ้น Sheets (เน็ตไม่เสถียร) ระบบจะส่งให้อัตโนมัติ ไม่ต้องกดซ้ำนะคะ');
+    renderHist();
+  });
+}
+
 // ── RENDER HISTORY ──
 function histSearchGo(){
   var ac = document.getElementById('hist-ac');
@@ -4235,11 +4301,15 @@ function renderHist(){
   });
 
   if (filtered.length === 0) {
-    tbody.innerHTML = `<tr id="hist-empty-row"><td colspan="8" style="text-align:center;padding:24px;color:var(--g4)"><div style="font-size:32px;margin-bottom:6px">📋</div>ยังไม่มีประวัติรายการ<br><span style="font-size:11px">เริ่มรับเข้าหรือเบิกออกพัสดุเพื่อดูประวัติค่ะ</span></td></tr>`;
+    tbody.innerHTML = `<tr id="hist-empty-row"><td colspan="9" style="text-align:center;padding:24px;color:var(--g4)"><div style="font-size:32px;margin-bottom:6px">📋</div>ยังไม่มีประวัติรายการ<br><span style="font-size:11px">เริ่มรับเข้าหรือเบิกออกพัสดุเพื่อดูประวัติค่ะ</span></td></tr>`;
     if (countEl) countEl.textContent = '0 รายการ';
     if (summEl)  summEl.innerHTML = '';
     return;
   }
+
+  var canManage = (typeof isAdmin==='function') && isAdmin();
+  var voidedKeys = {};
+  TXLOG.forEach(function(t){ var mm=String(t.note||'').match(/⟲ref:(.+)$/); if(mm) voidedKeys[mm[1].trim()]=true; });
 
   tbody.innerHTML = filtered.map(tx => {
     const isRecv   = tx.type === 'recv';
@@ -4252,6 +4322,17 @@ function renderHist(){
     const qtyColor = isRecv ? 'var(--ok-t)' : isAdj ? 'var(--nv)' : 'var(--rd-t)';
     const qtySign  = isRecv ? '+' : isAdj ? (tx.qty >= 0 ? '+' : '') : '-';
     const stockColor = tx.newStock <= 0 ? 'var(--rd-t)' : tx.newStock <= 10 ? 'var(--wn-t)' : 'var(--ok-t)';
+    var _refk = txRefKey(tx);
+    var _isReversal = /⟲ref:/.test(String(tx.note||''));
+    var actionCell;
+    if(!canManage) actionCell = '';
+    else if(_isReversal) actionCell = '<span style="font-size:10px;color:var(--g4)" title="รายการกลับ (ยกเลิก)">↩︎</span>';
+    else if(voidedKeys[_refk]) actionCell = '<span style="font-size:10px;color:var(--rd-t);font-weight:600">ยกเลิกแล้ว</span>';
+    else if(tx.type==='recv'||tx.type==='wd') actionCell = '<button type="button" class="hist-void-btn" '
+      + 'data-vtype="'+tx.type+'" data-vcode="'+escA(tx.code)+'" data-vname="'+escA(tx.name)+'" data-vunit="'+escA(tx.unit)+'" '
+      + 'data-vlot="'+escA(tx.lot)+'" data-vqty="'+escA(tx.qty)+'" data-vdate="'+escA(tx.date)+'" data-vuser="'+escA(tx.user)+'" '
+      + 'style="font-size:10px;padding:3px 7px;border:1px solid var(--rd-t);color:var(--rd-t);background:var(--rd-b);border-radius:6px;cursor:pointer;white-space:nowrap">↩️ ยกเลิก</button>';
+    else actionCell = '<span style="font-size:10px;color:var(--g4)">—</span>';
     return `<tr>
       <td style="font-size:11px">${tx.date}</td>
       <td>${typeBadge}</td>
@@ -4261,8 +4342,15 @@ function renderHist(){
       <td>${tx.unit}</td>
       <td style="font-size:11px;color:var(--g5)">${tx.user}</td>
       <td style="font-weight:700;color:${stockColor}">${tx.newStock}${(tx._balJump && searchF) ? ' <span title="คงเหลือนี้เป็นยอดจริง ณ เวลานั้น (ปรับจากการนับจริง/มีคนทำพร้อมกัน) — ไม่ใช่ความผิดพลาดของรายการนี้" style="color:var(--g4);font-weight:400;cursor:help">&#8505;</span>' : ''}</td>
+      <td style="text-align:center">${actionCell}</td>
     </tr>`;
   }).join('');
+
+  // ปุ่มยกเลิก — ผูก event ครั้งเดียว (delegation รองรับแถวที่ render ใหม่)
+  if(tbody && !tbody._voidWired){
+    tbody._voidWired = true;
+    tbody.addEventListener('click', function(e){ var b = e.target.closest && e.target.closest('.hist-void-btn'); if(b) voidTxFromBtn(b); });
+  }
 
   if (countEl) countEl.textContent = filtered.length + ' รายการ';
 
