@@ -3851,18 +3851,19 @@ function saveWd(){
                 : lotPlan.length === 1 ? lotPlan[0].lot
                 : lotPlan.map(function(p){ return p.lot + '×' + p.qty; }).join(', ');
 
-    TXLOG.unshift({
-      date: thaiDate(now),
-      rawDate: now,
-      type: 'wd',
-      name, code, lot: lotStr, qty, unit,
-      oldStock, newStock,
-      user
-    });
-    syncPromises.push(syncOrQueue(GS_HISTORY_URL, { date: thaiDate(now), type: 'เบิกออก', code, name, qty, remaining: newStock, lot: lotStr, user, note: '' }, 'ประวัติเบิก: '+name));
-    // อัปเดตยอดคงเหลือแบบ "ส่วนต่าง" (หักออก qty จากยอดจริงในเซิร์ฟเวอร์) — กันหลายคนเบิกพร้อมกันแล้วเขียนทับกัน
+    var txRow = { date: thaiDate(now), rawDate: now, type: 'wd', name, code, lot: lotStr, qty, unit, oldStock, newStock, user };
+    TXLOG.unshift(txRow);
     if (item && item.code && item.code !== '—') {
-      syncPromises.push(syncOrQueue(GS_ITEMS_URL, { action: 'adjustStock', code: item.code, delta: -qty }, 'ยอดคงเหลือ: '+item.name));
+      // หักยอดคงเหลือ (ส่วนต่าง+ล็อก) ก่อน แล้วค่อยลงประวัติด้วย "ยอดจริงจากเซิร์ฟเวอร์"
+      // → คอลัมน์คงเหลือในประวัติตรงกับยอดจริงเสมอ แม้หลายคนเบิกพร้อมกัน (เลิกใช้ optimistic ที่เคยทำยอดประวัติ≠รายงาน)
+      syncPromises.push(
+        syncGetJSON(GS_ITEMS_URL, { action: 'adjustStock', code: item.code, delta: -qty }, 'ยอดคงเหลือ: '+item.name)
+          .then(function(res){
+            var bal = (res && typeof res.cur === 'number') ? res.cur : newStock;   // ออฟไลน์/คิว → fallback optimistic
+            if (res && typeof res.cur === 'number'){ item.cur = bal; txRow.newStock = bal; }
+            return syncOrQueue(GS_HISTORY_URL, { date: txRow.date, type: 'เบิกออก', code, name, qty, remaining: bal, lot: lotStr, user, note: '' }, 'ประวัติเบิก: '+name);
+          })
+      );
       // ตัดยอดทะเบียนล็อตตามแผน FEFO — รวมทุกบรรทัด = qty เสมอ (ทะเบียนล็อตลดเท่าคงเหลือ)
       lotPlan.forEach(function(p){
         syncPromises.push(syncOrQueue(GS_ITEMS_URL, { action: 'deductLot', code: item.code, name: item.name, lot: p.lot, qty: p.qty }, 'ตัดล็อต: '+item.name+' '+p.lot));
@@ -3872,6 +3873,9 @@ function saveWd(){
           if (exL.qty <= 0 && exL.lot !== '—' && exL.lot !== '-') item.lots = item.lots.filter(function(L){ return L !== exL; });
         }
       });
+    } else {
+      // พัสดุไม่มีรหัส — ลงประวัติแบบเดิม (ไม่มี adjustStock ให้ดึงยอดจริง)
+      syncPromises.push(syncOrQueue(GS_HISTORY_URL, { date: txRow.date, type: 'เบิกออก', code, name, qty, remaining: newStock, lot: lotStr, user, note: '' }, 'ประวัติเบิก: '+name));
     }
     saved++;
   });
@@ -3891,6 +3895,7 @@ function saveWd(){
   if(wbtn){ wbtn.disabled=true; wbtn.textContent='⏳ กำลังบันทึก...'; }
 
   Promise.all(syncPromises).then(function(results){
+    syncStockTable(); filterStock(); updateDashStats();   // แสดงคงเหลือจริงหลังหักยอดจากเซิร์ฟเวอร์ (กันเพี้ยนตอนหลายคนทำพร้อมกัน)
     var failed = results.filter(function(ok){ return !ok; }).length;
     if (failed === 0) {
       alert('✅ บันทึกเบิกพัสดุ ' + saved + ' รายการเรียบร้อยแล้วค่ะ!\n💊 ประวัติอัปเดตแล้วค่ะ 😊');
@@ -3988,11 +3993,18 @@ function saveWd(){
     const oldStock = item ? (item.cur || 0) : 0;
     const newStock = oldStock + qty;
     if (item) item.cur = newStock;
-    TXLOG.unshift({ date: thaiDate(now), rawDate: now, type: 'recv', name, code, lot, qty, unit, oldStock, newStock, user, exp: exp || '' });
-    syncPromises.push(syncOrQueue(GS_HISTORY_URL, { date: recvDateTh, type: 'รับเข้า', code, name, qty, remaining: newStock, lot, user, note: exp ? 'หมดอายุ: '+exp : '' }, 'ประวัติรับเข้า: '+name));
-    // อัปเดตยอดคงเหลือแบบ "ส่วนต่าง" (บวกเข้า qty กับยอดจริงในเซิร์ฟเวอร์) — กันหลายคนทำพร้อมกันแล้วเขียนทับกัน
+    var txRow = { date: thaiDate(now), rawDate: now, type: 'recv', name, code, lot, qty, unit, oldStock, newStock, user, exp: exp || '' };
+    TXLOG.unshift(txRow);
+    // บวกยอดคงเหลือ (ส่วนต่าง+ล็อก) ก่อน แล้วลงประวัติด้วย "ยอดจริงจากเซิร์ฟเวอร์" → คงเหลือในประวัติตรงกับรายงานเสมอ (เลิก optimistic)
     if (item && item.code && item.code !== '—') {
-      syncPromises.push(syncOrQueue(GS_ITEMS_URL, { action: 'adjustStock', code: item.code, delta: qty }, 'ยอดคงเหลือ: '+item.name));
+      syncPromises.push(
+        syncGetJSON(GS_ITEMS_URL, { action: 'adjustStock', code: item.code, delta: qty }, 'ยอดคงเหลือ: '+item.name)
+          .then(function(res){
+            var bal = (res && typeof res.cur === 'number') ? res.cur : newStock;
+            if (res && typeof res.cur === 'number'){ item.cur = bal; txRow.newStock = bal; }
+            return syncOrQueue(GS_HISTORY_URL, { date: recvDateTh, type: 'รับเข้า', code, name, qty, remaining: bal, lot, user, note: exp ? 'หมดอายุ: '+exp : '' }, 'ประวัติรับเข้า: '+name);
+          })
+      );
       // เพิ่ม/บวกยอด lot ในทะเบียน lot (tab Lot — แถวใหม่เกิดเฉพาะใน tab นี้)
       syncPromises.push(syncOrQueue(GS_ITEMS_URL, { action: 'upsertLot', code: item.code, name: name, lot: lot, qty: qty, recv: recvDateTh, exp: exp || '' }, 'เพิ่มล็อต: '+name));
       var exL = (item.lots||[]).find(function(L){ return L.lot === (lot||'—'); });
@@ -4006,6 +4018,9 @@ function saveWd(){
         });
         item.lot = item.lots[0].lot; item.exp = item.lots[0].exp; item.recv = item.lots[0].recv;
       }
+    } else {
+      // พัสดุไม่มีรหัส — ลงประวัติแบบเดิม (ไม่มี adjustStock ให้ดึงยอดจริง)
+      syncPromises.push(syncOrQueue(GS_HISTORY_URL, { date: recvDateTh, type: 'รับเข้า', code, name, qty, remaining: newStock, lot, user, note: exp ? 'หมดอายุ: '+exp : '' }, 'ประวัติรับเข้า: '+name));
     }
     saved++;
   });
@@ -4017,6 +4032,7 @@ function saveWd(){
   if(rbtn){ rbtn.disabled=true; rbtn.textContent='⏳ กำลังบันทึก...'; }
 
   Promise.all(syncPromises).then(function(results){
+    syncStockTable(); filterStock(); updateDashStats();   // แสดงคงเหลือจริงหลังบวกยอดจากเซิร์ฟเวอร์
     var failed = results.filter(function(ok){ return !ok; }).length;
     if (failed === 0) {
       alert('✅ บันทึกรับพัสดุ ' + saved + ' รายการเรียบร้อยแล้วค่ะ!\n📦 ประวัติอัปเดตแล้วค่ะ 😊');
@@ -5828,6 +5844,23 @@ function syncOrQueue(url, bodyObj, label){
       outboxSave(q);
       updateOutboxBadge();
       return false;
+    });
+}
+
+// เหมือน syncOrQueue แต่คืน "คำตอบ JSON" จากเซิร์ฟเวอร์ (เช่น ยอดคงเหลือจริงหลัง adjustStock)
+// สำเร็จ → คืน object ; ล้มเหลว → เก็บเข้าคิวแล้วคืน null (ให้ผู้เรียก fallback เป็นยอด optimistic)
+function syncGetJSON(url, bodyObj, label){
+  if(bodyObj && typeof bodyObj==='object' && !bodyObj.txId){
+    bodyObj.txId = Date.now().toString(36) + Math.random().toString(36).slice(2,9);
+  }
+  return fetch(url, { method:'POST', headers:{'Content-Type':'text/plain'}, body: JSON.stringify(bodyObj) })
+    .then(function(r){ if(!r.ok) throw new Error('HTTP '+r.status); return r.json().catch(function(){ return { ok:true }; }); })
+    .catch(function(){
+      var q = outboxLoad();
+      q.push({ id: Date.now()+'-'+Math.random().toString(36).slice(2,7), url:url, body:bodyObj, label:label||'', ts:new Date().toISOString() });
+      outboxSave(q);
+      updateOutboxBadge();
+      return null;
     });
 }
 
